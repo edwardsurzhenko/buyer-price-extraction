@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from pathlib import Path
 
 os.environ["USE_TF"] = "0"
@@ -31,7 +32,7 @@ MODELS = {
 }
 
 
-def contexts(data, tok):
+def contexts(data, tok, extended=False):
     # Маркеры распознаются токенизатором даже рядом с пунктуацией.
     lines = []
     for row, msgs, cs in data:
@@ -45,8 +46,18 @@ def contexts(data, tok):
             for c in reversed(cs):
                 if c.index == i:
                     at = len(c.left)
-                    s = s[:at] + " " + tok.mask_token + " " + s[at:]
-            pieces.append(("продавец: " if m["side"] else "покупатель: ") + s)
+                    if extended:
+                        end = at + len(c.price)
+                        s = s[:at] + " " + tok.mask_token + " «" + s[at:end] + "» " + s[end:]
+                    else:
+                        s = s[:at] + " " + tok.mask_token + " " + s[at:]
+            if extended and not s.strip():
+                continue
+            pieces.append(
+                ("Продавец: " if m["side"] else "Покупатель: ") + s + " " + tok.sep_token
+                if extended
+                else ("продавец: " if m["side"] else "покупатель: ") + s
+            )
         line = " ".join(pieces)
         lines.append(re.sub(r"\s+", " ", line) if tok.mask_token == "<mask>" else line)
     return iter(tok(lines, add_special_tokens=False, verbose=False)["input_ids"])
@@ -72,9 +83,9 @@ def hints(cs, j):
     ]
 
 
-def encode_chats(data, tok, width=176):
+def encode_chats(data, tok, width=176, weights=None):
     encoded = []
-    texts = contexts(data, tok)
+    texts = contexts(data, tok, extended=weights is not None)
     cats = {
         k: [tok.cls_token_id] + tok.encode(v, add_special_tokens=False) + [tok.sep_token_id]
         for k, v in VERTICALS.items()
@@ -99,7 +110,14 @@ def encode_chats(data, tok, width=176):
             positions = [x - start + len(prompt) for x in loc[a:b]]
             labels = [int(c.price == row.get("target")) for c in cs[a:b]]
             encoded.append(
-                (toks, positions, labels, offset + a, [hints(cs, j) for j in range(a, b)])
+                (
+                    toks,
+                    positions,
+                    labels,
+                    offset + a,
+                    [hints(cs, j) for j in range(a, b)],
+                    weights[row["vertical"]] if weights else 1.0,
+                )
             )
             a = b
         offset += len(cs)
@@ -121,15 +139,16 @@ def batches(items, train, bs=48):
         y = np.full(pos.shape, -1, np.float32)
         f = np.zeros((*pos.shape, 12), np.float32)
         indices = []
+        scales = np.ones(len(group), np.float32)
         for i, k in enumerate(group):
-            tokens, positions, labels, off, extra = items[k]
+            tokens, positions, labels, off, extra, scales[i] = items[k]
             size = len(positions)
             ids[i, : len(tokens)] = tokens
             pos[i, :size] = positions
             y[i, :size] = labels
             f[i, :size] = extra
             indices.extend(range(off, off + size))
-        yield indices, [torch.from_numpy(v).cuda() for v in (ids, pos, y, f)]
+        yield indices, [torch.from_numpy(v).cuda() for v in (ids, pos, y, f, scales)]
 
 
 class Ranker(nn.Module):
@@ -151,21 +170,21 @@ class Ranker(nn.Module):
         return self.head(torch.cat([v, f], dim=-1)).squeeze(-1).float()
 
 
-def objective(logits, y):
+def objective(logits, y, scales):
     # Если одна цена повторилась, суммируем вероятности всех правильных позиций.
     z = logits.masked_fill(y < 0, -1e4)
     z = torch.cat([z, torch.zeros_like(z[:, :1])], 1)
     valid = torch.cat([y > 0, (y <= 0).all(dim=1, keepdim=True)], 1)
-    rank = (z.logsumexp(1) - z.masked_fill(~valid, -1e4).logsumexp(1)).mean()
+    rank = ((z.logsumexp(1) - z.masked_fill(~valid, -1e4).logsumexp(1)) * scales).mean()
     ce = nn.functional.binary_cross_entropy_with_logits(logits, y.clamp_min(0), reduction="none")
-    return 0.55 * rank + 0.45 * ((ce * (y >= 0)).sum(1) / (y >= 0).sum(1)).mean()
+    return 0.55 * rank + 0.45 * ((ce * (y >= 0)).sum(1) / (y >= 0).sum(1) * scales).mean()
 
 
 @torch.no_grad()
 def evaluate(net, data):
     net.eval()
     result = np.zeros(sum(len(t[1]) for t in data), np.float32)
-    for idx, (x, pos, y, f) in batches(data, False):
+    for idx, (x, pos, y, f, _) in batches(data, False):
         with torch.autocast("cuda", dtype=torch.float16):
             z = net(x, pos, f)
         z = z.masked_fill(y < 0, -1e4)
@@ -178,13 +197,26 @@ def train_joint(train, dev, family, seed):
     assert torch.cuda.is_available(), "CUDA required"
     torch.manual_seed(seed)
     random.seed(seed)
+    extended = family == "extended"
+    if extended:
+        family = "large"
     model, rev, lr = MODELS[family]
     kind = RobertaTokenizerFast if family == "large" else BertTokenizerFast
     tokenizer = kind.from_pretrained(model, revision=rev)
     assert tokenizer.pad_token_id == 0
     print("Tokenizer", kind.__name__, tokenizer.mask_token_id, flush=True)
-    a = encode_chats(train, tokenizer)
-    b = encode_chats(dev, tokenizer)
+    if extended:
+        # Общий вес для всех окон категории, без изменения баланса классов внутри неё.
+        positives = Counter(r["vertical"] for r, m, c in train if r["target"] != "NONE")
+        weights = {
+            v: (sum(positives.values()) / (len(positives) * n)) ** 0.5 for v, n in positives.items()
+        }
+        print("weights", weights, flush=True)
+        a = encode_chats(train, tokenizer, width=256, weights=weights)
+        b = encode_chats(dev, tokenizer, width=256, weights=weights)
+    else:
+        a = encode_chats(train, tokenizer)
+        b = encode_chats(dev, tokenizer)
     print(f"encoded {len(a)} training and {len(b)} evaluation windows", flush=True)
     net = Ranker(model, rev).cuda()
     opt = torch.optim.AdamW(
@@ -196,18 +228,19 @@ def train_joint(train, dev, family, seed):
         fused=True,
     )
     scaler = torch.amp.GradScaler("cuda", init_scale=2048)
-    total = 2 * ((len(a) + 47) // 48)
+    bs = 32 if extended else 48
+    total = 2 * ((len(a) + bs - 1) // bs)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda t: min((t + 1) / (0.1 * total), (total - t) / (0.9 * total))
     )
     start = time.monotonic()
     for ep in range(2):
         net.train()
-        for step, (_, (x, pos, y, f)) in enumerate(batches(a, True)):
+        for step, (_, (x, pos, y, f, scales)) in enumerate(batches(a, True, bs)):
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16):
                 z = net(x, pos, f)
-            loss = objective(z, y)
+            loss = objective(z, y, scales)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -232,7 +265,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--check", action="store_true")
-    p.add_argument("--family", choices=["base", "large", "baseline"], default="base")
+    p.add_argument("--family", choices=["base", "large", "baseline", "extended"], default="base")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
     assert torch.cuda.is_available()
